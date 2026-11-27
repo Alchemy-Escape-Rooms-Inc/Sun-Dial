@@ -624,3 +624,27 @@ Controller Nano not on USB here (no COM port) -> needs USB to flash:
 
 ## 2026-11-14 - controller v3.5.3 FLASHED
 Controller Nano on USB COM39 (CH340). Banner before: v3.5.1 (so v3.5.2 was never loaded either). Fresh compile 15180 B, uploaded, banner after: "SunDial SpinStop v3.5.3". Prop test pending: inner presses should count one per real stop (no +1 ~45 ms after PRESSED on the wire).
+
+## 2026-11-27 - post-mortem of the 11-26 game (61 guesses, never one "true") -> bridge 4.7.1 (built, NOT flashed)
+Wire log mqtt_2026-11-26_195606.txt, 21:09-21:37:
+- The dial was NOT hung and NOT in the wrong mode: bridge heartbeats RUNNING all game, 579 controller lines mirrored,
+  "game start" 21:09:41, lap 13349 ms, Clue 1 at 21:09:54 (sky played 001).
+- The bridge did NOT drop a "true": it publishes the symbol the moment it reads "choose ... -> CORRECT" (before the
+  mirror's rate cap) and a correct answer also moves the Clue to 2. Clue stayed 1 until the 21:37:30 PUZZLE_RESET.
+- So the controller judged all 61 presses wrong. Rebuilt from SunDial/Outer + /Inner at each "choose pin: PRESSED":
+  the answer to clue 1 is the bottle = outer 2 with inner 3. They pressed at outer/inner 1/2 (8x), 10/4 (5x),
+  1/5 (4x), 10/1, 1/3 (3x each), 2/1 (2x) ... never at 2/3. By the dial's own counters the right pair was never
+  dialled. NOT CONFIRMED: whether the counters matched what the rings physically showed (5 "missed tooth counted"
+  lines in the game = the inner ring still skips a tooth now and then).
+- Real software gap found: the mirror's 50 ms rate cap threw away the verdict line "choose outer=N inner=M ->
+  wrong" every time (it follows "choose pin: PRESSED" in the same instant) and the "step=N ..." line. Nobody
+  watching the wire (GM, WatchTower, the AI) could see what the dial thought was chosen. 4.7.1 always mirrors
+  "choose ... ->", "step=" and "SOLVED" lines. Parley's dial coach already understands the "choose outer=.. inner=.."
+  line. SunDial/Wrong is deliberately still not published (D7 is the inner button; Parley works from /nano).
+- Outage check: bridge already retries Wi-Fi/broker without blocking, reboots after 2 min offline, 30 s watchdog. OK.
+Build: arduino-cli compile --fqbn esp32:esp32:esp32s3 Code/SunDial_Bridge -> 975693 bytes. Bins: Code/SunDial_Bridge/build_471
+Rollback: Code/SunDial_Bridge/build_470/SunDial_Bridge.ino.bin (git c3ae2fc / b0d5a0e)
+Flash (broker up, dial powered): espota.exe -i 10.1.10.200 -p 3232 -a <wifi pw> -f Code\SunDial_Bridge\build_471\SunDial_Bridge.ino.bin
+Check: STATUS on SunDial/command shows VER4.7.1; start the dial, press the middle button once on a wrong pair ->
+  SunDial/nano shows BOTH "choose pin: PRESSED" and "choose outer=N inner=M -> wrong".
+Controller Nano v3.5.3: no change.

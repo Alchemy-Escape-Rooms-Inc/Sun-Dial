@@ -300,8 +300,18 @@ void handleNanoLine(char* line) {
   // The Nano prints a bare number + " off" per LED at boot; skip that chatter.
   if (strcmp(line, "off") == 0 || (line[0] >= '0' && line[0] <= '9' && line[1] == 0)) return;
   unsigned long now = millis();
-  if (strcmp(line, nanoLastMirror) == 0 && now - nanoLastMirrorMs < 2000) return;  // dedupe repeats
-  if (now - nanoLastMirrorMs < NANO_MIRROR_MIN_GAP_MS) return;                      // rate cap
+  // 4.7.1: the controller prints "choose pin: PRESSED" and, in the same instant,
+  // the verdict "choose outer=N inner=M -> wrong|CORRECT" (and "step=N ..." right
+  // after the lap time). The 50 ms rate cap threw the second line away every
+  // time, so on 11-26 the wire showed 61 presses and not one verdict - nobody
+  // watching could tell what the dial thought the players had chosen. These
+  // lines now always go out; the cap still applies to everything else.
+  bool important = (strncmp(line, "choose ", 7) == 0 && strstr(line, "->") != NULL) ||
+                   strncmp(line, "step=", 5) == 0 || strncmp(line, "SOLVED", 6) == 0;
+  if (!important) {
+    if (strcmp(line, nanoLastMirror) == 0 && now - nanoLastMirrorMs < 2000) return;  // dedupe repeats
+    if (now - nanoLastMirrorMs < NANO_MIRROR_MIN_GAP_MS) return;                      // rate cap
+  }
   strncpy(nanoLastMirror, line, sizeof(nanoLastMirror) - 1);
   nanoLastMirrorMs = now;
   if (mqtt.connected()) mqtt.publish(TOPIC_NANO, line, false);
