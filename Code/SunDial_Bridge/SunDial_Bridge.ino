@@ -106,6 +106,16 @@ const char*    TOPIC_CLUE  = "MermaidsTale/SunDial/Clue";      // 4.6.0: current
 const int      TRIGGER_OUT_PIN   = 17;    // -> Nano A6
 const int      NANO_RX_PIN       = 13;    // <- Nano D1 via divider (4.6.2: moved off GPIO 18, which sinks to 0 V when powered = damaged)
 const unsigned long TRIGGER_PULSE_MS     = 500;
+// 4.8.0: RESTART KNOCK. The controller's carrier board has no A6 pad, so the
+// GPIO 17 wire can never be connected. The five symbol wires (HOUSE_PINS 0..4)
+// are unused since 4.7.0, so the restart now also goes back down them: driven
+// HIGH/LOW every KNOCK_STEP_MS, three times, then released to inputs again.
+// SpinStop v3.6.0 restarts on four edges in that rhythm. Which wire is which no
+// longer matters (the bridge-side wiring is shifted): all five carry the knock.
+const unsigned long KNOCK_STEP_MS        = 100;
+const int           KNOCK_LEVELS         = 6;     // HIGH,LOW,HIGH,LOW,HIGH,LOW then release
+const int           KNOCK_PINS           = 5;     // HOUSE_PINS[0..4]; [5] (GPIO 16) was never wired
+const unsigned long KNOCK_QUIET_MS       = 300;   // ignore our own edges this long after releasing
 const unsigned long GAMESTART_GUARD_MS   = 3000;  // ignore GameStart this soon after subscribing (retained replay)
 const unsigned long NANO_MIRROR_MIN_GAP_MS = 50;  // ~20 lines/s max on /nano
 
@@ -167,6 +177,9 @@ unsigned long lastHeartbeatMs = 0;
 unsigned long lastMqttOkMs = 0;      // last time the broker connection was up
 unsigned long lastMqttAttemptMs = 0; // last connect attempt (retry backoff)
 unsigned long triggerHighMs = 0;      // 0 = trigger line idle
+int           knockStep     = 0;      // 4.8.0: 0 = idle, 1..KNOCK_LEVELS = level being held
+unsigned long knockStepMs   = 0;
+unsigned long knockEndMs    = 0;      // 0 = no knock just finished
 unsigned long subscribedMs = 0;       // when we last (re)subscribed; GameStart guard
 char  nanoLine[96];
 int   nanoLineLen = 0;
@@ -241,8 +254,35 @@ void pulseNano(const char* why) {
   triggerHighMs = millis();
   if (triggerHighMs == 0) triggerHighMs = 1;
   char buf[64];
-  snprintf(buf, sizeof(buf), "[NANO] trigger pulse (%s)", why);
+  snprintf(buf, sizeof(buf), "[NANO] trigger pulse + knock (%s)", why);
   logLine(buf);
+  for (int i = 0; i < KNOCK_PINS; i++) {          // 4.8.0: start the knock
+    detachInterrupt(digitalPinToInterrupt(HOUSE_PINS[i]));
+    pinMode(HOUSE_PINS[i], OUTPUT);
+    digitalWrite(HOUSE_PINS[i], HIGH);
+  }
+  knockStep = 1;
+  knockStepMs = millis();
+}
+
+void releaseKnockPins() {
+  for (int i = 0; i < KNOCK_PINS; i++) {
+    pinMode(HOUSE_PINS[i], INPUT_PULLDOWN);
+    attachInterrupt(digitalPinToInterrupt(HOUSE_PINS[i]), ISRS[i], RISING);
+  }
+  knockStep = 0;
+  knockEndMs = millis();
+  if (knockEndMs == 0) knockEndMs = 1;
+}
+
+void serviceKnock() {
+  if (knockStep != 0 && millis() - knockStepMs >= KNOCK_STEP_MS) {
+    knockStepMs += KNOCK_STEP_MS;
+    if (knockStep >= KNOCK_LEVELS) { releaseKnockPins(); return; }
+    knockStep++;
+    for (int i = 0; i < KNOCK_PINS; i++) digitalWrite(HOUSE_PINS[i], (knockStep & 1) ? HIGH : LOW);
+  }
+  if (knockEndMs != 0 && millis() - knockEndMs >= KNOCK_QUIET_MS) knockEndMs = 0;
 }
 
 void serviceTriggerPulse() {
@@ -436,7 +476,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 void setupOTA() {
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.onStart([]() { digitalWrite(TRIGGER_OUT_PIN, LOW); logLine("OTA update starting - back in ~30 s"); });
+  ArduinoOTA.onStart([]() { digitalWrite(TRIGGER_OUT_PIN, LOW); if (knockStep != 0) releaseKnockPins(); logLine("OTA update starting - back in ~30 s"); });
   ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });   // a slow upload must not trip the 30 s watchdog
   ArduinoOTA.onEnd([]()   { Serial.println("OTA done, rebooting"); });
   ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA error %u\n", (unsigned)e); });
@@ -516,6 +556,7 @@ void loop() {
   ensureMqtt();
   mqtt.loop();
   serviceTriggerPulse();   // 4.5.0
+  serviceKnock();          // 4.8.0
   pollNanoSerial();        // 4.5.0
 
   // Offline self-reboot: loop() can be alive while the WiFi/MQTT
@@ -533,6 +574,11 @@ void loop() {
   // dropped as noise. No dedupe and no counting — M3 owns that.
   unsigned long nowMs = millis();
   for (int i = 0; i < NUM_PINS; i++) {
+    if (i < KNOCK_PINS && (knockStep != 0 || knockEndMs != 0)) {   // 4.8.0: our own knock, not the controller talking
+      pendingEdge[i] = false;
+      edgeSeenMs[i] = 0;
+      continue;
+    }
     if (pendingEdge[i]) {
       noInterrupts();
       pendingEdge[i] = false;

@@ -1,4 +1,16 @@
-//  SunDial_SpinStop  -  controller Nano firmware v3.5.1  (2026-10-16)
+//  SunDial_SpinStop  -  controller Nano firmware v3.6.0  (2026-12-07)
+//
+//  v3.6.0: RESTART FROM THE NETWORK BOARD WITHOUT A NEW WIRE. The carrier board
+//  has no pad for A6, so the bridge's GPIO17 trigger wire can never reach this
+//  controller and the dial did not restart on PUZZLE_RESET / GameStart. The five
+//  symbol wires (D2..D6 -> level shifter -> bridge) have carried nothing useful
+//  since bridge 4.7.0 (solves travel on the serial line), so they are now INPUTS
+//  here: bridge 4.8.0 "knocks" on them (HIGH/LOW every 100 ms, three times) and
+//  four edges in that rhythm = restart, same as serial 'r'. A rhythm (not a
+//  level) is used because the resting level depends on the shifter type, and it
+//  cannot be faked by a floating wire. This controller no longer drives D2..D6.
+//  Boot prints "knock lines rest=..." (resting level of D2..D6, '~' = unsteady,
+//  not listened to).
 //
 //  v3.5.1: no white "resting on" light (RESTING_LIGHT 0) - during play only
 //  solved symbols (green) are lit.
@@ -70,7 +82,7 @@
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 
-#define FW_VERSION "3.5.3"
+#define FW_VERSION "3.6.0"
 
 // ---------------------------------------------------------------- pins
 #define IR_OUTER_0        A2      // outer home mark (HIGH = mark in the beam)
@@ -207,7 +219,7 @@ Button btn_outer, btn_inner;
 // pull-down or a button wired to +5 V cannot read as held and run a wheel forever.
 bool outer_active_low = OUTER_BUTTON_ACTIVE_LOW, inner_active_low = INNER_BUTTON_ACTIVE_LOW;
 bool choose_prev = false, choose_edge = false;
-bool trigger_pending = false;
+volatile bool trigger_pending = false;   // set by serial 'r' or by the bridge's knock (v3.6.0)
 unsigned long attract_ms = 0;
 int attract_color = 0;
 const uint8_t ATTRACT_COLORS[][3] = { {0,0,255},{0,255,0},{55,0,127},{0,255,255},{51,51,255},{255,0,255},{255,255,255},{255,0,0} };
@@ -286,6 +298,30 @@ volatile bool outer_on = false, inner_on = false;
 ISR (TIMER2_COMPA_vect) {
   if (outer_on) PINB = _BV (PB1); else PORTB &= ~_BV (PB1);
   if (inner_on) PINB = _BV (PB0); else PORTB &= ~_BV (PB0);
+}
+// v3.6.0: the bridge's restart knock on the old symbol wires (D2..D6 = PCINT18..22).
+// Every level change on a listened wire lands here. Edges under 5 ms apart are the
+// same knock seen on a sister wire (or hum) and are skipped; 60-160 ms apart is the
+// bridge's 100 ms rhythm; four edges in rhythm = restart. A wire that chatters
+// (nothing driving it) switches the listening off instead of eating the processor.
+#define KNOCK_MIN_GAP_MS   60
+#define KNOCK_MAX_GAP_MS   160
+#define KNOCK_EDGES        4
+volatile uint8_t knock_count = 0;
+volatile unsigned long knock_last = 0;
+volatile uint16_t knock_chatter = 0;
+volatile bool knock_off = false;
+ISR (PCINT2_vect) {
+  unsigned long t = millis ();
+  unsigned long gap = t - knock_last;
+  if (gap < 5) { if (++knock_chatter > 2000) { PCICR &= ~_BV (PCIE2); knock_off = true; } return; }
+  knock_last = t;
+  if (gap >= KNOCK_MIN_GAP_MS && gap <= KNOCK_MAX_GAP_MS) {
+    if (++knock_count >= KNOCK_EDGES) { knock_count = 0; trigger_pending = true; }
+  } else {
+    knock_count = 1;
+    if (gap > 1000) knock_chatter = 0;
+  }
 }
 void outer_run ()  { outer_on = true; }
 void outer_stop () { outer_on = false; }
@@ -541,10 +577,8 @@ void handle_choose () {
   Serial.print (F("choose outer=")); Serial.print (outer_pos); Serial.print (F(" inner=")); Serial.print (inner_counter);
   Serial.println (right ? F(" -> CORRECT") : F(" -> wrong"));
   if (right) {
-    digitalWrite (st.house, HIGH);              // 2 s pulse -> bridge -> MQTT SunDial/<Symbol> true
-    all_leds (0, 255, 0);
+    all_leds (0, 255, 0);                       // v3.6.0: no HOUSE pulse any more - the bridge reads the "-> CORRECT" line above
     delay (FEEDBACK_MS);
-    digitalWrite (st.house, LOW);
     solved_sym[st.answer] = true;
     next_step ();
   } else {
@@ -599,7 +633,8 @@ void setup () {
   pinMode (INNER_CONTROL, OUTPUT); inner_stop ();
   TCCR2A = _BV (WGM21); TCCR2B = _BV (CS22); OCR2A = 249; TIMSK2 = _BV (OCIE2A);   // Timer2: 1 kHz tick for the control lines
   pinMode (CHOOSE, INPUT_PULLUP);
-  for (int p = 2; p <= 7; p++) { if (p == OUTER_BUTTON_PIN || p == INNER_BUTTON_PIN) continue; pinMode (p, OUTPUT); digitalWrite (p, LOW); }
+  for (int p = 2; p <= 6; p++) { if (p == OUTER_BUTTON_PIN || p == INNER_BUTTON_PIN) continue; pinMode (p, INPUT); }   // v3.6.0: old symbol wires now LISTEN for the bridge's knock
+  if (HOUSE_6 != OUTER_BUTTON_PIN && HOUSE_6 != INNER_BUTTON_PIN) { pinMode (HOUSE_6, OUTPUT); digitalWrite (HOUSE_6, LOW); }
 #if !OUTER_BUTTON_ANALOG
   pinMode (OUTER_BUTTON_PIN, INPUT_PULLUP);
 #endif
@@ -608,6 +643,21 @@ void setup () {
 #endif
   delay (5);
   Serial.print (F("SunDial SpinStop v")); Serial.println (FW_VERSION);
+  {                                             // v3.6.0: which old symbol wires sit still? Only those are listened to.
+    uint8_t first = PIND, moved = 0, mask = 0;
+    for (int i = 0; i < 200; i++) { moved |= (PIND ^ first); delay (1); }
+    Serial.print (F("knock lines rest="));
+    for (int p = 2; p <= 6; p++) {
+      if (p == OUTER_BUTTON_PIN || p == INNER_BUTTON_PIN) { Serial.print ('b'); continue; }
+      if (moved & _BV (p)) { Serial.print ('~'); continue; }
+      Serial.print ((first & _BV (p)) ? '1' : '0');
+      mask |= _BV (p);
+    }
+    Serial.println (mask ? F(" (D2..D6; listening for the bridge's restart knock)") : F(" - NO steady line, restart knock OFF"));
+    PCMSK2 = mask;                              // D2..D6 = PCINT18..22 = the same bit numbers in PCMSK2
+    PCIFR = _BV (PCIF2);
+    if (mask) PCICR |= _BV (PCIE2);
+  }
   bool select_held = digitalRead (CHOOSE) == LOW;
   bool outer_flipped = read_button_raw (OUTER_BUTTON_PIN, OUTER_BUTTON_ANALOG, outer_active_low);
   bool inner_flipped = read_button_raw (INNER_BUTTON_PIN, INNER_BUTTON_ANALOG, inner_active_low);
@@ -635,6 +685,7 @@ void loop () {
   unsigned long now = millis ();
   read_inputs (now);
 
+  if (knock_off) { knock_off = false; Serial.println (F("knock lines chattering - restart knock switched OFF until the next power-up")); }
   if (trigger_pending) { trigger_pending = false; Serial.println (F("trigger -> restart")); start_game (); return; }
 
   switch (phase) {
